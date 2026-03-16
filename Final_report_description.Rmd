@@ -1,0 +1,428 @@
+---
+title: "STA 141A:  Predicting Wildfire Incidence in the United States"
+author:  "Egnegt Odbayar"
+output: html_document
+---
+
+------------------------------------------------------------------------
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Overview
+
+The goal of this final project is to develop a prediction model for the incidence and location of notable wildfires in the United States ([link](https://www.kaggle.com/datasets/rtatman/188-million-us-wildfires/data)). You will use historical wildfire records to estimate the probability that a wildfire will occur in a given geographic area during a future month.
+
+A full modeling pipeline is expected, including: - Careful problem formulation and data preprocessing\
+- Exploratory analysis to motivate modeling choices\
+- Predictive modeling with appropriate validation\
+- Clear interpretation and communication of results
+
+Students are expected to submit a final written report, organized according to the sections described below. Each student is expected to write their own reproducible report, but discussion is encouraged.
+
+------------------------------------------------------------------------
+
+## Data and background
+
+You can find and download a subset of historical wildfire records derived from the Kaggle dataset *“188 Million US Wildfires”*. The dataset includes wildfire ignition locations, discovery dates, containment dates, and final burned area across the contiguous United States. You are encouraged, but not required, to use the full dataset from the original source.
+
+Wildfires vary widely in size, and the vast majority of recorded fires are very small and quickly contained. Modeling all recorded fires would lead to extreme class imbalance and would obscure the dynamics of fires that are operationally and scientifically meaningful.
+
+To address this, you may filter the raw wildfire records to retain only “notable” fires. A recommended cutoff is to retain only the wildfires with final burned area $\geq$ 300 acres. This threshold is consistent with operational wildfire reporting standards used by U.S. fire management agencies, where *large wildland fires* are commonly defined as: $\geq$ 100 acres in timber fuel models, or $\geq$ 300 acres in grass or brush fuel models
+
+**Alternative Cutoffs.** You may choose an alternative cutoff if you clearly justify your choice. Any alternative cutoff must be clearly justified in writing and applied consistently throughout the project.
+
+------------------------------------------------------------------------
+
+## Prediction Task
+
+The prediction task is formulated as a binary classification problem with spatial and temporal structure.
+
+-   **Outcome**\
+    For each spatial unit and month, define a binary variable indicating whether at least one notable wildfire occurs during that month.
+
+-   **Spatial unit**\
+    You may choose an appropriate spatial unit (e.g., grid cells, counties, or other geographic partitions). The choice should balance spatial resolution, interpretability, and data sparsity.
+
+-   **Temporal unit**\
+    Month. You may refine your resolution to week or day with clear justification.
+
+-   **Predictors**\
+    You may select any variables in the dataset as your predictors. External data sources (e.g., weather or land cover) are allowed but not required.
+
+------------------------------------------------------------------------
+
+```{r}
+library(tidyverse)
+library(slider)
+library(pROC)
+library(Matrix)
+library(zoo)
+library(randomForest)
+wildfire <- read.csv("C:/Users/egneg/Downloads/wildfires_sample_100k.csv")
+```
+
+### 0. Abstract
+
+This report develops a predictive model to estimate the probability of notable wildfires(over 300 acres) occuring in the United States using historical wildfire records.
+
+1.  We preprocessed the data to make spacial temporal units using 1 degree by 1 degree latitude-longitude grids and monthly time interval
+2.  We ensured that our predictors were suited for modeling, making them time-aware and ensuring that only past information was used
+3.  We used two exploratory plots to examine the spatial and temporal patterns of notable wildfires.
+4.  We compared the modeling of logistic regression to the random forest model. We found that logistic regression outperforms random forest by 1.04%
+
+### 1. Data Preprocessing
+
+```{r}
+colSums(is.na(wildfire))
+```
+
+First, I wanted to check which variables had NA's so that we can make a decision whether or not to omit or keep the rows that had them. However, the relevant variables that we will use in this report(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE, and STATE) do not have any NA's so we do not have to worry about missing data.
+
+```{r}
+sum(duplicated(wildfire))
+```
+
+The next thing I checked is for duplicated rows. In this case, there were none.
+
+```{r}
+wildfire <- wildfire %>%
+   filter(FIRE_SIZE >= 300) %>%
+   mutate(FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"), format = "%Y-%j"), 
+          STATE = as.factor(STATE),
+          YEAR = year(FIRE_DATE),
+          MONTH = month(FIRE_DATE))
+summary(wildfire)
+```
+
+To define notable fires, I employed a threshold of 300 acres to note fires. The vast majority of recorded fires are very small and quickly contained so including these minor fires may get in the way of understanding major fires and the meaningful patterns that they mau have. According to the U.S. Environmental Proetect Agency, 300 acres in grass and brush impacted by a fire is the typical cutoff point to report a wildland fire incident. I also made a new column called FIRE_DATE, along with YEAR and MONTH as it will be important to find temporal patterns and to make the grid layout. STATE was made a factor for statistical correctness and for future predictions.
+
+```{r}
+wildfire <- wildfire %>%
+  mutate(lat_bin = floor(LATITUDE),
+         lon_bin = floor(LONGITUDE),
+         ym = YEAR * 100 + MONTH )
+grid_month_fire <- wildfire %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(
+    n_fires         = n(),
+    fire_this_month = 1L,
+    .groups = "drop"
+  )
+head(grid_month_fire)
+```
+
+In hopes to find spatial patterns in wildfires, I created a grid to visualize the records with latitude and longitude.
+
+```{r}
+all_grids <- grid_month_fire %>% distinct(lat_bin, lon_bin)
+
+start_date <- ymd(paste0(min(grid_month_fire$ym) %/% 100, "-", min(grid_month_fire$ym) %% 100, "-01"))
+end_date   <- ymd(paste0(max(grid_month_fire$ym) %/% 100, "-", max(grid_month_fire$ym) %% 100, "-01"))
+
+all_months <- tibble(date = seq.Date(start_date, end_date, by = "month")) %>%
+  mutate(year = year(date), month = month(date), ym = year * 100 + month) %>%
+  select(ym, year, month)
+panel <- crossing(all_grids, all_months) %>%
+  left_join(grid_month_fire, by = c("lat_bin", "lon_bin", "ym")) %>%
+  mutate(
+    n_fires         = replace_na(n_fires, 0L),
+    fire_this_month = replace_na(fire_this_month, 0L)
+  )
+glimpse(panel)
+```
+
+I then constructed a complete panel with both grids and months.
+
+```{r}
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    y_next = lead(fire_this_month, n = 1L)
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(y_next))
+
+table(panel$y_next)
+```
+
+I then created an indicator for each grid and month that predicts if a notable fire occurs in that grid cell in the next month or not.
+
+```{r}
+mode_state <- function(x){
+  names(which.max(table(x)))
+}
+grid_state <- wildfire %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(state = mode_state(STATE), .groups = "drop")
+
+panel <- panel %>%
+  left_join(grid_state, by = c("lat_bin","lon_bin")) %>%
+  mutate(state = as.factor(state))
+
+panel %>% select('state') %>% summary
+```
+
+With grids that have multiple states in it, we aim to use the state that is the majority.
+
+```{r}
+panel <- panel %>%
+  mutate(
+    month_sin = sin(2 * pi * month / 12),
+    month_cos = cos(2 * pi * month / 12)
+  )
+panel %>% select('month_sin', 'month_cos') %>% head
+```
+
+It is necessary to implement seasonality as months that are far like December as month 12 and January as month 1 are actually really close.
+
+```{r}
+grid_fire_size <- wildfire %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(fire_size = sum(FIRE_SIZE, na.rm = TRUE), .groups = "drop")
+
+panel <- panel %>%
+  left_join(grid_fire_size, by = c("lat_bin","lon_bin", "ym")) %>%
+  mutate(fire_size = coalesce(fire_size, 0))
+
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    fire_lag12  = lag(fire_this_month, 12),
+    fire_roll3  = rollsum(n_fires, k = 3,  fill = NA, align = "right"),
+    fire_roll12 = rollsum(n_fires, k = 12, fill = NA, align = "right"),
+    size_roll3  = rollsum(fire_size, k = 3,  fill = NA, align = "right"),
+    size_roll12 = rollsum(fire_size, k = 12, fill = NA, align = "right")
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(fire_lag12),
+         !is.na(fire_roll3),
+         !is.na(fire_roll12),
+         !is.na(size_roll3),
+         !is.na(size_roll12))
+panel %>% 
+  select("n_fires", "fire_lag12", "fire_roll3", "fire_roll12", 
+         "size_roll3", "size_roll12") %>%
+  summary
+```
+
+When we account for lags in fire history like fire count lags and rolling fire counts, it becomes apparent that it would be necessary to calculate the average of fire size and use that instead of using it unaltered.
+
+```{r}
+dataset_summary <- tibble(
+  n_rows = nrow(panel),
+  year_min = min(panel$year),
+  year_max = max(panel$year),
+  spatial_unit = "1° x 1° lat-lon grid (floor bins)",
+  temporal_unit = "monthly",
+  outcome = "y_next = 1 if any notable fire occurs in grid cell next month",
+  predictors = "lat_bin, lon_bin, state, month_cos, month_sin, year, 
+    n_fires, fire_lag12, fire_roll3, fire_roll12, 
+    size_roll3, size_roll12"
+)
+
+dataset_summary
+```
+
+This is the summary table, detailing the size, years, spatial units, and predictors we are using to predict whether any notable fire will occur in a select grid cell next month, for the final dataset after all of the data pre-processing we did this part.
+
+### 2. Exploratory Data Analysis
+
+```{r}
+eda_spatial <- panel %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(fire_rate = mean(fire_this_month, na.rm = TRUE), .groups = "drop")
+
+ggplot(eda_spatial, aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  coord_quickmap(xlim = c(-125, -65), ylim = c(25, 50)) + 
+  geom_tile() +
+  labs(
+    title = "Spatial pattern: Mean next-month notable-fire rate by grid cell",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Mean y_next"
+  )
+```
+
+To examine the spatial pattern of wildfires, we will use a grid map of the U.S. map. When a grid is lighter in shade, it means that the outcome of a notable fire occurring in that grid is higher in probability. The Northeastern and Midwestern parts of the U.S. have the lowest chance of a wildfire as there are no grids in those areas which signify that the reported chance of a wildfire is 0%. The Western, Southwestern, and Southeastern have a higher chance compared to them with most of those areas having colored grids. These regions may be hotter and drier in climate while also having greater areas of grass and brush fuel which may faciliate more favorable conditions for a wildfire to spread. The highest chance of a notable wildfire in the next month seems to be as high as 6% with some areas in Florida and Arkansas having the lightest grids in color. The spatial clustering found on this plot supports the idea of using grid cells as units in our modeling because we could see especially that regional difference certainly plays in a role in wildfires.
+
+```{r}
+eda_month <- panel %>%
+  group_by(month) %>%
+  summarise(mean_y_next = mean(fire_this_month, na.rm = TRUE), .groups = "drop")
+
+ggplot(eda_month, aes(x = month, y = mean_y_next)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(
+    title = "Seasonality: Mean probability of a notable fire in the next month",
+    x = "Month",
+    y = "Mean of y_next"
+  )
+```
+
+To examine the temporal pattern of wildfires, we plot the mean probability of a notable fire in the next month compared to the months of the year. According to the plot, the months that have the highest chance of a wildfire would be in June, July, and August with those months peaking around the 0.017-0.020 area. These months are in the summer which may foster conditions like higher temperatures and lower humidity that could cause these wildfires to happen. From August, the probability of a notable fire in the next month drastically goes down in the months of September, October, and November to the all time low in December which is around 0.001. From December, it increases in the months of January, February, March, April, and May to the peaks mentioned before. This strong seasonal pattern motivated how our month variable was encoded as sine/cosine functions. It helps our model take into consider the cyclical nature of the variable when predicting notable fires.
+
+### 3. Modeling
+
+```{r}
+model_df <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0, 1))) %>%
+  select(y_next, lat_bin, lon_bin, state, 
+         month_cos, month_sin, year, 
+         n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3, size_roll12)
+glimpse(model_df)
+```
+
+1.  **Baseline model: Logistic Regression**
+
+Logistic Regression was used as it is simple for binary classification problems such as this one. It models a linear relationship with the log-odds of the outcome to find the probability of a wildfire occuring as a function of our predictors.
+
+$\log\left(\frac{p}{1-p}\right) = \beta_0 + \beta_1 \cdot \text{month\_sin} + \beta_2 \cdot \text{month\_cos} + \beta_3 \cdot \text{fire\_lag12} + \beta_4 \cdot \text{fire\_roll3} + \beta_5 \cdot \text{fire\_roll12} + \beta_6 \cdot \text{size\_roll3} + \beta_7 \cdot \text{size\_roll12} + \beta_8 \cdot \text{year} + \beta_9 \cdot \text{lat\_bin} + \beta_{10} \cdot \text{lon\_bin} + \boldsymbol{\beta}_{\text{state}}^{\top} \mathbf{x}_{\text{state}}$
+
+2.  **Model of choice: Random Forest**
+
+I decided to use the Random Forest model to avoid overfitting and maintain a base level amount of flexibility to improve the prediction accuracy. It builds decision trees using different subsets of the data and predictors to then aggregate their predictions into a majority vote. We will be using 500 trees to be trained on a bootstrapped sample of the data. At every split, a random subset of predictors is considered. At the end, the individual tree probability estimates are averaged for a final prediction.
+
+```{r}
+library(DiagrammeR)
+
+grViz("
+digraph RF {
+  rankdir=TB
+  node [shape=rectangle, style=filled, fontname='Helvetica']
+
+  Input [label='Grid-month feature vector', fillcolor='#D3D1C7']
+
+  T1 [label='Tree 1\\nBootstrap sample A', fillcolor='#9FE1CB']
+  T2 [label='Tree 2\\nBootstrap sample B', fillcolor='#9FE1CB']
+  T3 [label='Tree ...\\nBootstrap sample ...', fillcolor='#9FE1CB']
+  T4 [label='Tree 500\\nBootstrap sample N', fillcolor='#9FE1CB']
+
+  P1 [label='p̂₁ = 0.12', fillcolor='#FAC775']
+  P2 [label='p̂₂ = 0.08', fillcolor='#FAC775']
+  P3 [label='p̂ = ...', fillcolor='#FAC775']
+  P4 [label='p̂₅₀₀ = 0.15', fillcolor='#FAC775']
+
+  Agg [label='Average probability\\nFinal prediction: fire or no fire', fillcolor='#F5C4B3']
+
+  Input -> T1
+  Input -> T2
+  Input -> T3
+  Input -> T4
+  T1 -> P1
+  T2 -> P2
+  T3 -> P3
+  T4 -> P4
+  P1 -> Agg
+  P2 -> Agg
+  P3 -> Agg
+  P4 -> Agg
+}
+")
+```
+
+Idea of implementing DiagrammeR to make diagram of random forest modeling:
+
+[https://www.epirhandbook.com/en/new_pages/diagrams.html](https://www.epirhandbook.com/en/new_pages/diagrams.html#){.uri}
+
+### 4. Model Fitting and Validation
+
+```{r}
+years_sorted <- sort(unique(model_df$year))
+min_train_years <- 3
+
+feat_formula <- y_next ~ lat_bin + lon_bin + state + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12
+
+fold_results <- tibble(
+    train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+    valid_year = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]) %>%
+  mutate(
+      auc_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+          train <- model_df %>% filter(year <= tr_end)
+          valid <- model_df %>% filter(year == va_year)
+          
+
+          fit <- glm(feat_formula, data = train, family = binomial)
+
+          p_hat <- predict(fit, newdata = valid, type = "response")
+          roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+          as.numeric(auc(roc_obj))}),
+      auc_rf = map2_dbl(train_end_year, valid_year, function(tr_end, va_year){
+        train <- model_df %>% filter(year <= tr_end)
+        valid <- model_df %>%
+          filter(year == va_year)
+        train$y_next <- as.factor(train$y_next)
+        valid$y_next <- as.factor(valid$y_next)
+        fit <- randomForest(
+          feat_formula,
+          data = train,
+          ntree = 500,
+          mtry = 2,
+          importance = TRUE
+        )
+      p_hat <- predict(fit, newdata = valid, type = "prob")[, 2]
+      roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      as.numeric(auc(roc_obj))
+      }))
+fold_results
+```
+
+```{r}
+fold_long <- fold_results %>%
+  pivot_longer(
+    cols = c(auc_glm, auc_rf),
+    names_to = "model",
+    values_to = "auc"
+  )
+
+ggplot(fold_long, aes(x = valid_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Time-aware cross-validation diagnostic: AUC by validation year",
+    x = "Validation year",
+    y = "AUC",
+    color = "Model"
+  ) + 
+  theme_minimal()
+```
+
+```{r}
+round(mean(fold_results$auc_rf) / mean(fold_results$auc_glm) * 100, 2) - 100
+```
+
+In our diagnostic plot comparing both Logistic Regression and Random Forest modeling, we see that there are validation years where logistic regression performs better and there are validation years where random forest performs better. One notable year was 2010 where we see that the logistic regression has an all-time low of an AUC at under 0.50 but in 2009, we see the highest AUC by logistic regession at around 0.69. Random Forest does not have a significant low point like Logistic Regression but its peak is at 1999 at around 0.69. However, in the end, we can observe that Random Forest modeling under-performs Logistic Regression overall by 1.04%.
+
+### 5. Summary
+
+#### Data Pre-processing
+
+-   Missing values and duplicated rows were checked in the dataset and none were found for the variables used in this analysis
+
+-   Notable fires were defined as those with a final burned area of at least 300 acres
+
+-   A grid-month panel dataset was constructed to examine spatial patterns
+
+-   The variable that tracks months of wildfires was incorporated as a sine and cosine functions to find temporal patterns and to capture its cyclical nature while categorical variables are now factors
+
+-   All predictors were constructed using only past data to make sure that the model never looks into the future when making predictions
+
+#### Exploratory Data Analysis
+
+-   Spatial Patterns: Wildfire risk varies significantly from geographic region to region. We saw higher probabilities of fires appearing in the Western, Southeastern, and Southwestern areas of the United States. This suggests that there is an uneven, non-random distribution of wildfires and there is little uniformity in geographical location
+
+-   Temporal Patterns: There is a higher probability of a wildfire occurring in the summer compared to the other months of the calendar year.
+
+#### Modeling
+
+-   We modeled using a Logistic Regression model and a Random Forest model.
+
+-   We actively used time-aware cross-validation to train on past data when predicting future wildfire occurrences
+
+-   Altogether, while Random Forest does have its benefits like reducing the chance of overfitting, the Logistic Regression performed slightly better overall than Random Forest in terms of AUC.
